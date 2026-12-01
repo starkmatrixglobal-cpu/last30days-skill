@@ -1,19 +1,15 @@
 """Tests for hackernews.py - HN search via Algolia API."""
 
 import json
-import sys
 from datetime import datetime, timezone
-from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parent.parent / "skills" / "last30days" / "scripts"))
-
 from lib import hackernews
 
-
 # === Helper Functions ===
+
 
 def create_mock_hit(
     object_id="12345",
@@ -40,8 +36,8 @@ def create_mock_hit(
         "url": url,
     }
 
-
 # === Tests for _date_to_unix() ===
+
 
 def test_date_to_unix_basic():
     """Test converting YYYY-MM-DD to Unix timestamp."""
@@ -59,8 +55,8 @@ def test_date_to_unix_leap_day():
     expected = datetime(2024, 2, 29, tzinfo=timezone.utc).timestamp()
     assert result == int(expected)
 
-
 # === Tests for _unix_to_date() ===
+
 
 def test_unix_to_date_basic():
     """Test converting Unix timestamp to YYYY-MM-DD."""
@@ -77,8 +73,8 @@ def test_unix_to_date_with_time():
     
     assert result == "2026-01-15"
 
-
 # === Tests for _strip_html() ===
+
 
 def test_strip_html_basic():
     """Test HTML stripping and entity decoding."""
@@ -113,8 +109,8 @@ def test_strip_html_entities():
     # Entities are decoded
     assert "&" in result or "test" in result
 
-
 # === Tests for _title_matches_query() ===
+
 
 def test_title_matches_query_basic():
     """Test basic query matching."""
@@ -199,10 +195,11 @@ def test_title_matches_query_flattens_hyphens_and_commas():
     # query 'rust, go, zig' flattens; title contains 'go'
     assert hackernews._title_matches_query("Go 1.24 generics update", "rust, go, zig") is True
 
-
 # === Tests for search_hackernews() ===
 
 @patch('lib.hackernews.http.request')
+
+
 def test_search_hackernews_basic(mock_request):
     """Test basic HN search."""
     mock_request.return_value = {
@@ -221,22 +218,28 @@ def test_search_hackernews_basic(mock_request):
     assert len(result["hits"]) == 1
     assert mock_request.called
 
-
 @patch('lib.hackernews.http.request')
+
+
 def test_search_hackernews_depth_config(mock_request):
     """Test that depth parameter controls hit count."""
     mock_request.return_value = {"hits": [], "nbHits": 0}
     
-    # Quick mode should request 15 hits
+    # Quick mode returns up to 15 hits, but overfetches before client-side
+    # engagement filtering so low-point stories do not shrink result depth.
     hackernews.search_hackernews("test", "2026-01-01", "2026-01-31", depth="quick")
     
     call_args = mock_request.call_args[0]
     url = call_args[1]
     
-    assert "hitsPerPage=15" in url
-
+    expected_hits_per_page = (
+        hackernews.DEPTH_CONFIG["quick"] * hackernews.HN_OVERFETCH_MULTIPLIER
+    )
+    assert f"hitsPerPage={expected_hits_per_page}" in url
 
 @patch('lib.hackernews.http.request')
+
+
 def test_search_hackernews_date_filtering(mock_request):
     """Test that date range is applied correctly."""
     mock_request.return_value = {"hits": [], "nbHits": 0}
@@ -250,8 +253,9 @@ def test_search_hackernews_date_filtering(mock_request):
     assert "numericFilters" in url
     assert "created_at_i" in url
 
-
 @patch('lib.hackernews.http.request')
+
+
 def test_search_hackernews_http_error_handling(mock_request):
     """Test graceful handling of HTTP errors."""
     from lib.http import HTTPError
@@ -263,22 +267,67 @@ def test_search_hackernews_http_error_handling(mock_request):
     assert result["hits"] == []
     assert "error" in result
 
-
 @patch('lib.hackernews.http.request')
+
+
 def test_search_hackernews_engagement_filter(mock_request):
-    """Test that low-engagement stories are filtered."""
-    mock_request.return_value = {"hits": [], "nbHits": 0}
+    """Test that low-engagement stories are filtered client-side."""
+    mock_request.return_value = {
+        "hits": [
+            create_mock_hit(object_id="low", points=2),
+            create_mock_hit(object_id="high", points=3),
+        ],
+        "nbHits": 2,
+    }
     
-    hackernews.search_hackernews("test", "2026-01-01", "2026-01-31")
+    result = hackernews.search_hackernews("test", "2026-01-01", "2026-01-31")
     
     call_args = mock_request.call_args[0]
     url = call_args[1]
     
-    # Should filter for points > 2 (URL-encoded)
-    assert "points" in url and "%3E2" in url
+    # Algolia rejects points in numericFilters; keep only supported date filters.
+    assert "points" not in url
+    assert [hit["objectID"] for hit in result["hits"]] == ["high"]
 
+
+@patch('lib.hackernews.http.request')
+def test_search_hackernews_no_points_numericfilter(mock_request):
+    """numericFilters must NOT include a `points` clause.
+
+    `points` is not in the HN Algolia index's `numericAttributesForFiltering`,
+    so a `points>2` clause returns HTTP 400 ("invalid numeric attribute(points)")
+    and zero stories. Engagement is filtered client-side after overfetching
+    instead. This guards against the invalid filter being reintroduced.
+    """
+    mock_request.return_value = {"hits": [], "nbHits": 0}
+
+    hackernews.search_hackernews("test", "2026-01-01", "2026-01-31")
+
+    url = mock_request.call_args[0][1]
+
+    # Date filter stays; the invalid points filter must be gone.
+    assert "created_at_i" in url
+    assert "points" not in url
+
+
+@patch('lib.hackernews.http.request')
+def test_search_hackernews_truncates_after_overfetch(mock_request):
+    """Test that overfetching does not return more than the requested depth."""
+    mock_request.return_value = {
+        "hits": [
+            create_mock_hit(object_id=str(i), points=10)
+            for i in range(20)
+        ],
+        "nbHits": 20,
+    }
+
+    result = hackernews.search_hackernews("test", "2026-01-01", "2026-01-31", depth="quick")
+
+    assert len(result["hits"]) == 15
+    assert [hit["objectID"] for hit in result["hits"]] == [str(i) for i in range(15)]
 
 # === Tests for parse_hackernews_response() ===
+
 
 def test_parse_hackernews_response_basic():
     """Test parsing basic Algolia response."""
@@ -402,8 +451,8 @@ def test_parse_hackernews_response_empty_response():
     
     assert items == []
 
-
 # === Tests for engagement scoring ===
+
 
 def test_engagement_score_calculation():
     """Test that engagement dict contains points and comments."""
@@ -434,7 +483,6 @@ def test_engagement_score_zero_values():
     engagement = items[0]["engagement"]
     assert engagement["points"] == 0
     assert engagement["comments"] == 0
-
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

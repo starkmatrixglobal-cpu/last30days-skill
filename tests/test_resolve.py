@@ -1,11 +1,7 @@
 import io
-import sys
 import unittest
 from contextlib import redirect_stderr
-from pathlib import Path
 from unittest.mock import patch
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "last30days" / "scripts"))
 
 from lib import resolve
 from lib.resolve import MAX_SUBS, _merge_category_peers
@@ -107,6 +103,24 @@ class TestBuildContextSummary(unittest.TestCase):
     def test_items_with_empty_snippets(self):
         items = [{"snippet": ""}, {"snippet": ""}]
         self.assertEqual(resolve._build_context_summary(items), "")
+
+
+class TestCanonicalizeGithubRepos(unittest.TestCase):
+    def test_rewrites_integration_repo_to_canonical_product(self):
+        repos = ["openai/codex", "anthropics/claude-code-action"]
+        result = resolve.canonicalize_github_repos("claude code vs codex", repos, cap=None)
+        self.assertEqual(result, ["openai/codex", "anthropics/claude-code"])
+
+    def test_preserves_action_repo_when_topic_intends_action(self):
+        repos = ["anthropics/claude-code-action", "openai/codex"]
+        result = resolve.canonicalize_github_repos("claude code action setup", repos, cap=None)
+        self.assertIn("anthropics/claude-code-action", result)
+        self.assertNotIn("anthropics/claude-code", result)
+
+    def test_dedupes_case_insensitive_after_canonicalization(self):
+        repos = ["Anthropics/Claude-Code-Action", "anthropics/claude-code"]
+        result = resolve.canonicalize_github_repos("claude code", repos, cap=None)
+        self.assertEqual(result, ["Anthropics/Claude-Code"])
 
 
 class TestAutoResolve(unittest.TestCase):
@@ -344,6 +358,50 @@ class AutoResolveCategoryIntegration(unittest.TestCase):
     def test_no_backend_returns_category_none(self):
         result = resolve.auto_resolve("test topic", {})
         self.assertIsNone(result["category"])
+
+
+class ExtractOfficialDomainTests(unittest.TestCase):
+    def test_extracts_matching_registrable_domain(self):
+        items = [{"url": "https://www.thriftbooks.com/about-thriftbooks/", "title": "", "snippet": ""}]
+        self.assertEqual(
+            resolve._extract_official_domain("ThriftBooks", items),
+            "thriftbooks.com",
+        )
+
+    def test_skips_platform_hosts(self):
+        items = [
+            {"url": "https://www.reddit.com/r/thriftbooks/", "title": "", "snippet": ""},
+            {"url": "https://x.com/thriftbooks", "title": "", "snippet": ""},
+        ]
+        self.assertEqual(resolve._extract_official_domain("ThriftBooks", items), "")
+
+    def test_non_matching_domain_returns_empty(self):
+        items = [{"url": "https://bookriot.com/thriftbooks-review/", "title": "", "snippet": ""}]
+        self.assertEqual(resolve._extract_official_domain("ThriftBooks", items), "")
+
+    def test_empty_items_returns_empty(self):
+        self.assertEqual(resolve._extract_official_domain("ThriftBooks", []), "")
+
+
+class AutoResolveTrustpilotDomainTests(unittest.TestCase):
+    def test_no_backend_includes_empty_trustpilot_domain(self):
+        result = resolve.auto_resolve("test topic", {})
+        self.assertEqual(result["trustpilot_domain"], "")
+
+    @patch("lib.resolve.grounding.web_search")
+    def test_auto_resolve_fills_trustpilot_domain_from_news(self, mock_search):
+        def side_effect(query, date_range, config):
+            if "news" in query:
+                return [
+                    {"title": "ThriftBooks launches challenge",
+                     "snippet": "",
+                     "url": "https://www.thriftbooks.com/blog/challenge/"},
+                ], {}
+            return [], {}
+
+        mock_search.side_effect = side_effect
+        result = resolve.auto_resolve("ThriftBooks", {"BRAVE_API_KEY": "fake"})
+        self.assertEqual(result["trustpilot_domain"], "thriftbooks.com")
 
 
 if __name__ == "__main__":

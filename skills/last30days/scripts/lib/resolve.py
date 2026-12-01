@@ -8,18 +8,17 @@ before the planner runs. This is the engine-side equivalent of SKILL.md Steps
 from __future__ import annotations
 
 import re
-import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Optional
 
-from . import categories, dates, grounding
+from . import categories, dates, grounding, log
 
 MAX_SUBS = 10
 
 
 def _log(msg: str) -> None:
-    print(f"[Resolve] {msg}", file=sys.stderr)
+    log.source_log("Resolve", msg, tty_only=False)
 
 
 def _merge_category_peers(topic: str, subreddits: list[str]) -> tuple[list[str], Optional[str]]:
@@ -77,6 +76,7 @@ def _has_backend(config: dict) -> bool:
         or config.get("SERPER_API_KEY")
         or config.get("PARALLEL_API_KEY")
         or config.get("OPENROUTER_API_KEY")
+        or config.get("PERPLEXITY_API_KEY")
     )
 
 
@@ -139,6 +139,47 @@ def _extract_github_user(items: list[dict]) -> str:
     return max(counts, key=counts.get)
 
 
+# Hosts that can never be a brand's own site; their presence in results is
+# platform noise, not an official-domain signal.
+_PLATFORM_HOSTS = {
+    "reddit.com", "x.com", "twitter.com", "github.com", "youtube.com",
+    "facebook.com", "instagram.com", "tiktok.com", "linkedin.com",
+    "wikipedia.org", "medium.com", "trustpilot.com", "crunchbase.com",
+    "bloomberg.com", "apple.com", "play.google.com", "google.com",
+    "threads.com", "pinterest.com", "glassdoor.com", "indeed.com",
+    "news.ycombinator.com", "substack.com", "amazon.com", "ebay.com",
+}
+
+
+def _extract_official_domain(topic: str, items: list[dict]) -> str:
+    """Extract the brand's own domain from search-result URLs.
+
+    Conservative on purpose: only a hostname whose registrable label
+    normalizes to the topic name qualifies ("ThriftBooks" -> thriftbooks.com).
+    This feeds Trustpilot targeting as a HINT (the engine retries via the
+    CLI's own search when the hint misses), so a miss here is cheap and a
+    wrong guess is recoverable.
+    """
+    want = re.sub(r"[^a-z0-9]", "", topic.lower())
+    if not want:
+        return ""
+    host_pattern = re.compile(r"https?://([A-Za-z0-9.-]+)")
+    for item in items:
+        for source in [item.get("url", ""), f"{item.get('title', '')} {item.get('snippet', '')}"]:
+            for host in host_pattern.findall(source):
+                host = host.lower().strip(".")
+                bare = host.removeprefix("www.")
+                if any(bare == p or bare.endswith("." + p) for p in _PLATFORM_HOSTS):
+                    continue
+                labels = bare.split(".")
+                if len(labels) < 2:
+                    continue
+                registrable = labels[-2] if labels[-2] not in ("co", "com") or len(labels) < 3 else labels[-3]
+                if re.sub(r"[^a-z0-9]", "", registrable) == want:
+                    return bare
+    return ""
+
+
 def _extract_github_repos(items: list[dict]) -> list[str]:
     """Extract owner/repo strings from search results."""
     repo_pattern = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)")
@@ -158,6 +199,93 @@ def _extract_github_repos(items: list[dict]) -> list[str]:
                     seen.add(lower)
                     repos.append(match)
     return repos[:5]  # cap at 5 repos
+
+
+_INTEGRATION_SUFFIX_KEYWORDS: dict[str, set[str]] = {
+    "-action": {"action", "actions", "workflow", "workflows"},
+    "-sdk": {"sdk", "client", "library"},
+    "-plugin": {"plugin", "plugins", "extension", "extensions"},
+    "-plugins": {"plugin", "plugins", "extension", "extensions"},
+    "-docs": {"docs", "documentation"},
+    "-examples": {"example", "examples", "sample", "samples"},
+    "-template": {"template", "templates", "starter", "boilerplate"},
+}
+
+
+def _topic_tokens(topic: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", (topic or "").lower()))
+
+
+def _topic_entity_slugs(topic: str) -> list[str]:
+    entities = re.split(r"\b(?:vs|versus)\b", (topic or "").lower())
+    slugs: list[str] = []
+    for entity in entities:
+        tokens = re.findall(r"[a-z0-9]+", entity)
+        if tokens:
+            slugs.append("-".join(tokens))
+    return slugs
+
+
+def _repo_slug(repo: str) -> str:
+    parts = repo.split("/", 1)
+    if len(parts) != 2:
+        return ""
+    return parts[1].lower()
+
+
+def _canonicalize_integration_repo(topic: str, repo: str) -> str:
+    """Map integration repos back to canonical product repos when intent allows.
+
+    Example:
+      anthropics/claude-code-action -> anthropics/claude-code
+    unless topic explicitly asks for "action"/"workflow".
+    """
+    parts = repo.split("/", 1)
+    if len(parts) != 2:
+        return repo
+    owner, name = parts[0], parts[1]
+    lower_name = name.lower()
+    topic_words = _topic_tokens(topic)
+    for suffix, intent_words in _INTEGRATION_SUFFIX_KEYWORDS.items():
+        if not lower_name.endswith(suffix):
+            continue
+        if topic_words.intersection(intent_words):
+            return repo
+        base = name[: -len(suffix)]
+        if base:
+            return f"{owner}/{base}"
+    return repo
+
+
+def canonicalize_github_repos(topic: str, repos: list[str], *, cap: int | None = 5) -> list[str]:
+    """Normalize/priority-sort GitHub repos for the current topic.
+
+    - Rewrites common integration suffixes to canonical product repos when
+      topic intent does not mention those integrations.
+    - Promotes exact topic slug matches (e.g., `claude-code`) over partials.
+    """
+    canonicalized: list[str] = []
+    seen: set[str] = set()
+    for repo in repos:
+        candidate = _canonicalize_integration_repo(topic, repo.strip())
+        if "/" not in candidate:
+            continue
+        key = candidate.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        canonicalized.append(candidate)
+
+    topic_slugs = set(_topic_entity_slugs(topic))
+    if topic_slugs:
+        exact = [r for r in canonicalized if _repo_slug(r) in topic_slugs]
+        prefixed = [r for r in canonicalized if any(_repo_slug(r).startswith(f"{slug}-") for slug in topic_slugs) and r not in exact]
+        rest = [r for r in canonicalized if r not in exact and r not in prefixed]
+        canonicalized = exact + prefixed + rest
+
+    if cap is not None:
+        return canonicalized[:cap]
+    return canonicalized
 
 
 def _build_context_summary(items: list[dict]) -> str:
@@ -193,6 +321,7 @@ def auto_resolve(topic: str, config: dict) -> dict:
         "x_handle": "",
         "github_user": "",
         "github_repos": [],
+        "trustpilot_domain": "",
         "context": "",
         "category": None,
         "searches_run": 0,
@@ -240,18 +369,25 @@ def auto_resolve(topic: str, config: dict) -> dict:
     subreddits = _extract_subreddits(results.get("subreddit", []))
     x_handle = _extract_x_handle(results.get("x_handle", []))
     github_user = _extract_github_user(results.get("github", []))
-    github_repos = _extract_github_repos(results.get("github", []))
+    github_repos = canonicalize_github_repos(topic, _extract_github_repos(results.get("github", [])))
     context = _build_context_summary(results.get("news", []))
+    # Official-site domain doubles as the Trustpilot targeting hint (review
+    # pages are keyed by domain). Scan news first (official sites surface in
+    # coverage), then the handle query's profile-adjacent results.
+    trustpilot_domain = _extract_official_domain(
+        topic, (results.get("news") or []) + (results.get("x_handle") or [])
+    )
 
     subreddits, category = _merge_category_peers(topic, subreddits)
 
-    _log(f"Resolved {len(subreddits)} subreddits, x_handle={x_handle!r}, github_user={github_user!r}, github_repos={github_repos!r}, context_len={len(context)}, category={category!r}")
+    _log(f"Resolved {len(subreddits)} subreddits, x_handle={x_handle!r}, github_user={github_user!r}, github_repos={github_repos!r}, trustpilot_domain={trustpilot_domain!r}, context_len={len(context)}, category={category!r}")
 
     return {
         "subreddits": subreddits,
         "x_handle": x_handle,
         "github_user": github_user,
         "github_repos": github_repos,
+        "trustpilot_domain": trustpilot_domain,
         "context": context,
         "category": category,
         "searches_run": searches_run,

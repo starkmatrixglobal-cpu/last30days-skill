@@ -1,9 +1,5 @@
-import sys
 import unittest
-from pathlib import Path
 from unittest.mock import patch
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "last30days" / "scripts"))
 
 from lib import grounding
 
@@ -122,6 +118,54 @@ class ExaSearchTests(unittest.TestCase):
             self.assertEqual(0, artifact["resultCount"])
 
 
+class ParallelSearchTests(unittest.TestCase):
+    def test_parallel_search_filters_to_in_range_dated_items(self):
+        mock_response = {
+            "results": [
+                {
+                    "title": "Parallel Result",
+                    "url": "https://example.com/parallel",
+                    "snippet": "A parallel snippet",
+                    "publish_date": "2026-03-15T00:00:00Z",
+                },
+                {
+                    "title": "Old Parallel Result",
+                    "url": "https://example.com/old-parallel",
+                    "snippet": "Should be filtered",
+                    "publish_date": "2025-12-01T00:00:00Z",
+                },
+                {
+                    "title": "Undated Parallel Result",
+                    "url": "https://example.com/undated-parallel",
+                    "snippet": "Should also be filtered",
+                },
+            ]
+        }
+        with patch("lib.grounding.http.request", return_value=mock_response) as mock_req:
+            items, artifact = grounding.parallel_search(
+                "test", ("2026-02-25", "2026-03-27"), "fake-parallel-key"
+            )
+            self.assertEqual(1, len(items))
+            self.assertEqual("Parallel Result", items[0]["title"])
+            self.assertEqual("https://example.com/parallel", items[0]["url"])
+            self.assertEqual("2026-03-15", items[0]["date"])
+            self.assertTrue(items[0]["id"].startswith("WP"))
+            self.assertEqual("parallel", artifact["label"])
+            self.assertEqual(1, artifact["resultCount"])
+            self.assertEqual("POST", mock_req.call_args.args[0])
+            self.assertEqual("https://api.parallel.ai/v1/search", mock_req.call_args.args[1])
+            self.assertEqual(
+                "Bearer fake-parallel-key",
+                mock_req.call_args.kwargs["headers"]["Authorization"],
+            )
+
+    def test_parallel_search_returns_empty_for_no_results(self):
+        with patch("lib.grounding.http.request", return_value={"results": []}):
+            items, artifact = grounding.parallel_search("test", ("2026-02-25", "2026-03-27"), "key")
+            self.assertEqual([], items)
+            self.assertEqual(0, artifact["resultCount"])
+
+
 class WebSearchDispatchTests(unittest.TestCase):
     def test_auto_selects_brave_when_key_present(self):
         config = {"BRAVE_API_KEY": "test-key"}
@@ -141,10 +185,32 @@ class WebSearchDispatchTests(unittest.TestCase):
             grounding.web_search("test", ("2026-02-25", "2026-03-27"), config, backend="auto")
             mock.assert_called_once()
 
-    def test_auto_returns_empty_when_no_keys(self):
-        items, artifact = grounding.web_search("test", ("2026-02-25", "2026-03-27"), {}, backend="auto")
+    def test_auto_selects_parallel_when_only_parallel_key(self):
+        config = {"PARALLEL_API_KEY": "test-key"}
+        with patch("lib.grounding.parallel_search", return_value=([], {})) as mock:
+            grounding.web_search("test", ("2026-02-25", "2026-03-27"), config, backend="auto")
+            mock.assert_called_once()
+
+    def test_auto_returns_empty_when_no_keys_and_native_search(self):
+        # On a native-search host (signal set) with no paid key, the engine
+        # leaves general web to the model's own search and returns nothing.
+        config = {"LAST30DAYS_NATIVE_SEARCH": "1"}
+        items, artifact = grounding.web_search("test", ("2026-02-25", "2026-03-27"), config, backend="auto")
         self.assertEqual([], items)
         self.assertEqual({}, artifact)
+
+    def test_auto_falls_to_keyless_when_no_keys_and_no_native_search(self):
+        # No paid key and no native search -> keyless floor is used.
+        with patch("lib.grounding.web_search_keyless.keyless_search",
+                   return_value=([], {"label": "keyless"})) as mock_keyless:
+            grounding.web_search("test", ("2026-02-25", "2026-03-27"), {}, backend="auto")
+        mock_keyless.assert_called_once()
+
+    def test_explicit_keyless_backend_invokes_keyless(self):
+        with patch("lib.grounding.web_search_keyless.keyless_search",
+                   return_value=([], {"label": "keyless"})) as mock_keyless:
+            grounding.web_search("test", ("2026-02-25", "2026-03-27"), {}, backend="keyless")
+        mock_keyless.assert_called_once()
 
     def test_none_returns_empty(self):
         config = {"BRAVE_API_KEY": "test-key"}
@@ -167,6 +233,14 @@ class WebSearchDispatchTests(unittest.TestCase):
             mock_exa.assert_called_once()
             mock_serper.assert_not_called()
 
+    def test_auto_prefers_serper_over_parallel(self):
+        config = {"SERPER_API_KEY": "serper-key", "PARALLEL_API_KEY": "parallel-key"}
+        with patch("lib.grounding.serper_search", return_value=([], {})) as mock_serper, \
+             patch("lib.grounding.parallel_search", return_value=([], {})) as mock_parallel:
+            grounding.web_search("test", ("2026-02-25", "2026-03-27"), config, backend="auto")
+            mock_serper.assert_called_once()
+            mock_parallel.assert_not_called()
+
     def test_auto_prefers_brave_when_all_keys_present(self):
         config = {"BRAVE_API_KEY": "brave-key", "EXA_API_KEY": "exa-key", "SERPER_API_KEY": "serper-key"}
         with patch("lib.grounding.brave_search", return_value=([], {})) as mock_brave, \
@@ -184,6 +258,10 @@ class WebSearchDispatchTests(unittest.TestCase):
     def test_explicit_brave_without_key_raises(self):
         with self.assertRaises(RuntimeError):
             grounding.web_search("test", ("2026-02-25", "2026-03-27"), {}, backend="brave")
+
+    def test_explicit_parallel_without_key_raises(self):
+        with self.assertRaises(RuntimeError):
+            grounding.web_search("test", ("2026-02-25", "2026-03-27"), {}, backend="parallel")
 
     def test_unsupported_backend_raises(self):
         with self.assertRaises(ValueError):
@@ -271,6 +349,34 @@ class RedditEnrichItemsTests(unittest.TestCase):
             any("rate-limited" in msg.lower() or "rate limited" in msg.lower() for msg in captured_stderr),
             msg=f"Expected a rate-limit stderr message, got: {captured_stderr!r}",
         )
+
+class RedditEnrichmentIsolationTests(unittest.TestCase):
+    def test_enrichment_http_failure_does_not_poison_web_source(self):
+        """A reddit.com enrichment fetch failure (e.g. a 403 on a datacenter IP)
+        is a secondary operation on already-retrieved web results; it must not be
+        attributed to the web/grounding source and discard those results."""
+        from lib import http
+
+        retrieved = [
+            {"url": "https://www.reddit.com/r/x/comments/1/abc/", "title": "T", "snippet": "s"},
+        ]
+
+        def fake_enrich(items):
+            # The enricher swallows the error, but the http layer records the
+            # terminal failure into whatever capture sink is currently active.
+            http._record_failure(http.HTTPError("Blocked", status_code=403))
+            return items
+
+        with http.capture_failures() as source_sink:
+            with patch.object(grounding, "web_search_keyless") as wsk, \
+                 patch.object(grounding, "_enrich_reddit_items", side_effect=fake_enrich):
+                wsk.keyless_search.return_value = (list(retrieved), {"keyless_backend": "startpage"})
+                items, _ = grounding.web_search(
+                    "q", ("2026-02-25", "2026-03-27"), {}, backend="keyless")
+
+        self.assertEqual(len(items), 1)
+        # The enrichment 403 is isolated in its own sink; the source's sink is clean.
+        self.assertEqual(source_sink, [])
 
 
 if __name__ == "__main__":
